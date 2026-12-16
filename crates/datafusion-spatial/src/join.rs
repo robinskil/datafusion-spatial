@@ -8,6 +8,64 @@
 //! probes the grid with each row of the other side. Only the rows of the cells that overlap
 //! reach the exact test.
 //!
+//! # How it runs
+//!
+//! The join has two inputs:
+//!
+//! - The **build side** is the left child. The operator collects it whole, as one partition,
+//!   and puts it in an index.
+//! - The **probe side** is the right child. It streams batch by batch, in all its partitions at
+//!   the same time.
+//!
+//! The rule makes the smaller input the build side. Row counts decide when both inputs state
+//! them. Otherwise the bytes of the scanned files decide. See `build_on_right`.
+//!
+//! ## Step 1: build the index, once for all partitions
+//!
+//! The first output partition that runs starts one shared future. Every other partition awaits
+//! the same future, so the build side is read only once. A DataFusion file scan gives its files
+//! to whichever stream asks first. A build side read once per partition would be split between
+//! the partitions, and matches would be lost.
+//!
+//! The future does three things:
+//!
+//! 1. It collects the build batches and joins them into one batch.
+//! 2. It computes the bounding box of each geometry.
+//! 3. It builds a [`BboxGrid`] over those boxes.
+//!
+//! The grid divides the extent of all boxes into a square of cells, with about one cell per row.
+//! Each row id goes into every cell that its box covers, so a large polygon can be in many cells.
+//! The ids are in two flat arrays: `starts[c]..starts[c + 1]` gives the ids of cell `c`. A row
+//! with an empty box, such as a null geometry, goes into no cell, because it matches nothing.
+//!
+//! ## Step 2: probe, in each partition
+//!
+//! Each probe batch goes through `join_one_batch`:
+//!
+//! 1. Compute the bounding box of each probe geometry.
+//! 2. Ask the grid for the build rows in the cells that the probe box overlaps. A build row can
+//!    be in several cells, and [`Candidates`] removes the repeats.
+//! 3. Test each candidate pair on its boxes with [`Predicate::bbox_verdict`]. When the boxes
+//!    decide, the pair needs no geometry work. For `ST_Intersects`, boxes that do not overlap
+//!    prove the pair false.
+//! 4. When the boxes cannot decide, read both geometries with [`GeometryReader`] and run the
+//!    exact test, [`Predicate::evaluate`]. The probe geometry is read once per row and serves
+//!    all its candidates.
+//! 5. Keep the argument order of the query. `ST_Contains(a, b)` is not `ST_Contains(b, a)`, and
+//!    the build side can be either argument after the rule swaps the inputs.
+//! 6. Add each match to two lists of row indices. Arrow's `take` then gathers the columns of both
+//!    sides, and the projection of the replaced join applies after that. The batch states its
+//!    row count, because a join under `count(*)` keeps no column.
+//!
+//! ## Cost and limits
+//!
+//! - A nested loop tests every pair: 200 regions and 385,000 points are 77 million pairs. The
+//!   grid tests only the rows of the cells that each probe box touches.
+//! - The build side must fit in memory. It does not spill.
+//! - Skewed data, with most rows in a few cells, makes each probe return many candidates. The
+//!   answer stays correct, and the cost moves toward the nested loop.
+//! - The operator reports no metrics.
+//!
 //! # How to install it
 //!
 //! The rule is not on by default, because it rewrites physical plans. Add it when you build the
