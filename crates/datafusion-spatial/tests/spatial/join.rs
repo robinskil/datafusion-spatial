@@ -266,3 +266,220 @@ async fn nulls_agree() -> datafusion::error::Result<()> {
     assert!(actual.is_empty(), "a null argument matches nothing");
     Ok(())
 }
+
+/// A source that serves each partition once, as a scan with a shared file queue does.
+///
+/// A second read of a partition returns no rows. A join that reads its build side once per
+/// output partition then loses matches.
+#[derive(Debug)]
+struct OnceSource {
+    inner: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    served: std::sync::Mutex<Vec<bool>>,
+}
+
+impl OnceSource {
+    fn new(inner: Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> Self {
+        let partitions = inner.properties().partitioning.partition_count();
+        Self {
+            inner,
+            served: std::sync::Mutex::new(vec![false; partitions]),
+        }
+    }
+}
+
+impl datafusion::physical_plan::DisplayAs for OnceSource {
+    fn fmt_as(
+        &self,
+        _t: datafusion::physical_plan::DisplayFormatType,
+        f: &mut std::fmt::Formatter,
+    ) -> std::fmt::Result {
+        write!(f, "OnceSource")
+    }
+}
+
+impl datafusion::physical_plan::ExecutionPlan for OnceSource {
+    fn name(&self) -> &str {
+        "OnceSource"
+    }
+
+    fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+        self.inner.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> datafusion::error::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
+        let first = {
+            let mut served = self.served.lock().unwrap();
+            !std::mem::replace(&mut served[partition], true)
+        };
+        if first {
+            return self.inner.execute(partition, context);
+        }
+        Ok(Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                self.inner.schema(),
+                futures::stream::empty(),
+            ),
+        ))
+    }
+}
+
+/// Split one batch into `parts` batches of near equal size.
+fn split(batch: &RecordBatch, parts: usize) -> Vec<Vec<RecordBatch>> {
+    let size = batch.num_rows().div_ceil(parts);
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset < batch.num_rows() {
+        let length = size.min(batch.num_rows() - offset);
+        out.push(vec![batch.slice(offset, length)]);
+        offset += length;
+    }
+    out
+}
+
+/// The build side is read once for all output partitions, so every probe partition sees all of
+/// it. A build side read once per partition would lose the matches of all but the first.
+#[tokio::test]
+async fn every_partition_sees_the_whole_build_side() -> datafusion::error::Result<()> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::{collect, ExecutionPlan};
+    use datafusion_spatial::join::{inner_join_schema, SpatialJoinExec};
+    use datafusion_spatial::kernels::predicate::Predicate;
+
+    let expected = pairs(&session(false)?, INTERSECTS).await?.len();
+    assert!(expected > 0, "the fixture must produce matches");
+
+    let shapes = squares_table(200, 100.0, 6.0)?;
+    let points = points_table(400, 100.0)?;
+    let build = MemorySourceConfig::try_new_exec(&split(&shapes, 4), shapes.schema(), None)?;
+    let build: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::new(
+        OnceSource::new(build),
+    )));
+    let probe = MemorySourceConfig::try_new_exec(&split(&points, 4), points.schema(), None)?;
+
+    let join = Arc::new(SpatialJoinExec::new(
+        build,
+        probe,
+        1,
+        1,
+        Predicate::Intersects,
+        true,
+        None,
+        inner_join_schema(&shapes.schema(), &points.schema()),
+    ));
+    let batches = collect(join, SessionContext::new().task_ctx()).await?;
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, expected);
+    Ok(())
+}
+
+/// `count(*)` keeps no column of the join, so the join emits batches with a row count only.
+#[tokio::test]
+async fn a_count_over_the_join_agrees() -> datafusion::error::Result<()> {
+    let sql = "SELECT count(*) FROM shapes s JOIN pts p ON ST_Intersects(s.shape, p.geom)";
+    let plan = plan_of(&session(true)?, sql).await?;
+    assert!(
+        plan.contains("SpatialJoinExec"),
+        "the rule must fire, plan was:\n{plan}"
+    );
+
+    let expected = pairs(&session(false)?, INTERSECTS).await?.len() as i64;
+    let batches = session(true)?.sql(sql).await?.collect().await?;
+    use arrow_array::cast::AsArray;
+    let count = batches[0]
+        .column(0)
+        .as_primitive::<arrow_array::types::Int64Type>()
+        .value(0);
+    assert_eq!(count, expected);
+    Ok(())
+}
+
+/// The first child of the spatial join in `plan`, which is its build side.
+fn build_side_fields(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> Option<Vec<String>> {
+    if plan.name() == "SpatialJoinExec" {
+        let build = plan.children()[0];
+        let mut names = Vec::new();
+        for field in build.schema().fields() {
+            names.push(field.name().clone());
+        }
+        return Some(names);
+    }
+    for child in plan.children() {
+        if let Some(names) = build_side_fields(child) {
+            return Some(names);
+        }
+    }
+    None
+}
+
+/// A session with a large point table and a small shape table, in no fixed join order.
+fn uneven_session(spatial: bool) -> datafusion::error::Result<SessionContext> {
+    let ctx = session(spatial)?;
+    ctx.register_batch("many", points_table(20000, 100.0)?)?;
+    ctx.register_batch("few", squares_table(5, 100.0, 6.0)?)?;
+    Ok(ctx)
+}
+
+/// The build side is collected whole and the probe side streams in parallel. So the join builds
+/// on the smaller input, whatever order the query names them in.
+#[tokio::test]
+async fn the_smaller_input_is_the_build_side() -> datafusion::error::Result<()> {
+    let ctx = uneven_session(true)?;
+    for sql in [
+        "SELECT p.id, s.box_id FROM many p JOIN few s ON ST_Intersects(p.geom, s.shape)",
+        "SELECT p.id, s.box_id FROM few s JOIN many p ON ST_Intersects(p.geom, s.shape)",
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let fields = build_side_fields(&plan).expect("a spatial join");
+        assert!(
+            fields.iter().any(|name| name == "shape"),
+            "{sql} builds on {fields:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A swapped join keeps the column order and the argument order of the query.
+#[tokio::test]
+async fn a_swapped_join_agrees_with_the_nested_loop() -> datafusion::error::Result<()> {
+    for sql in [
+        "SELECT p.id, s.box_id FROM many p JOIN few s ON ST_Intersects(p.geom, s.shape)",
+        "SELECT s.box_id, p.id FROM few s JOIN many p ON ST_Intersects(p.geom, s.shape)",
+        "SELECT p.id, s.box_id FROM many p JOIN few s ON ST_Within(p.geom, s.shape)",
+        "SELECT s.box_id, p.id FROM many p JOIN few s ON ST_Contains(s.shape, p.geom)",
+    ] {
+        let expected = pairs(&uneven_session(false)?, sql).await?;
+        let actual = pairs(&uneven_session(true)?, sql).await?;
+        assert!(!expected.is_empty(), "{sql} must produce matches");
+        assert_eq!(actual, expected, "{sql}");
+    }
+    Ok(())
+}

@@ -40,14 +40,16 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt32Array};
+use datafusion::arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
 use datafusion::arrow::compute::{concat_batches, take};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{exec_err, internal_err, JoinSide, JoinType, Result};
+use datafusion::common::{exec_err, internal_err, DataFusionError, JoinSide, JoinType, Result};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr};
@@ -57,13 +59,14 @@ use datafusion::physical_plan::joins::NestedLoopJoinExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     collect, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
-    PlanProperties, SendableRecordBatchStream,
+    PlanProperties, SendableRecordBatchStream, StatisticsArgs, StatisticsContext,
 };
 use datafusion_spatial_kernels::bbox::{fill_bboxes, Bbox};
 use datafusion_spatial_kernels::index::{BboxGrid, Candidates};
 use datafusion_spatial_kernels::materialize::GeometryReader;
 use datafusion_spatial_kernels::predicate::Predicate;
-use futures::{StreamExt, TryStreamExt};
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use geoarrow_array::GeoArrowArray;
 use geoarrow_schema::GeoArrowType;
 
@@ -175,16 +178,96 @@ fn rewrite(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     GeoArrowType::from_arrow_field(left_input.schema().field(left.index)).ok()?;
     GeoArrowType::from_arrow_field(right_input.schema().field(right.index)).ok()?;
 
+    let projection = join.projection().as_ref().map(|p| p.to_vec());
+    if !build_on_right(left_input, right_input) {
+        return Some(Arc::new(SpatialJoinExec::new(
+            Arc::clone(left_input),
+            Arc::clone(right_input),
+            left.index,
+            right.index,
+            predicate,
+            first_is_left,
+            projection,
+            join.schema(),
+        )));
+    }
+
+    // Build on the right input. The operator emits the build fields first, so a projection maps
+    // the fields back to the order of the join it replaces.
+    let left_fields = left_input.schema().fields().len();
+    let right_fields = right_input.schema().fields().len();
+    let original = match projection {
+        Some(indices) => indices,
+        None => (0..left_fields + right_fields).collect(),
+    };
+    let mut swapped = Vec::with_capacity(original.len());
+    for index in original {
+        if index < left_fields {
+            swapped.push(index + right_fields);
+        } else {
+            swapped.push(index - left_fields);
+        }
+    }
     Some(Arc::new(SpatialJoinExec::new(
-        Arc::clone(left_input),
         Arc::clone(right_input),
-        left.index,
+        Arc::clone(left_input),
         right.index,
+        left.index,
         predicate,
-        first_is_left,
-        join.projection().as_ref().map(|p| p.to_vec()),
+        !first_is_left,
+        Some(swapped),
         join.schema(),
     )))
+}
+
+/// True when the right input is the better build side.
+///
+/// The build side is collected whole, and the probe side streams in parallel. So the smaller
+/// input should build. Row counts decide when both inputs state them. Otherwise the bytes of the
+/// files the inputs scan decide, because a scan without statistics still lists its files. When
+/// neither is known for both inputs, the join keeps the order DataFusion chose.
+fn build_on_right(left: &Arc<dyn ExecutionPlan>, right: &Arc<dyn ExecutionPlan>) -> bool {
+    if let (Some(left_rows), Some(right_rows)) = (estimated_rows(left), estimated_rows(right)) {
+        return right_rows < left_rows;
+    }
+    if let (Some(left_bytes), Some(right_bytes)) = (scanned_bytes(left), scanned_bytes(right)) {
+        return right_bytes < left_bytes;
+    }
+    false
+}
+
+/// The row count the plan states, exact or estimated.
+fn estimated_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    let statistics = StatisticsContext::new()
+        .compute(plan.as_ref(), &StatisticsArgs::new())
+        .ok()?;
+    statistics.num_rows.get_value().copied()
+}
+
+/// The bytes of every file that the scans under `plan` read. `None` when a leaf is not a file
+/// scan, because its size is then unknown.
+fn scanned_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+    let children = plan.children();
+    if children.is_empty() {
+        let source = downcast_plan::<DataSourceExec>(plan)?;
+        let config =
+            (source.data_source().as_ref() as &dyn Any).downcast_ref::<FileScanConfig>()?;
+        let mut bytes = 0u64;
+        for group in &config.file_groups {
+            for file in group.iter() {
+                bytes += match &file.range {
+                    Some(range) => u64::try_from(range.end - range.start).unwrap_or(0),
+                    None => file.object_meta.size,
+                };
+            }
+        }
+        return Some(bytes);
+    }
+    let mut bytes = 0u64;
+    for child in children {
+        bytes += scanned_bytes(child)?;
+    }
+    Some(bytes)
 }
 
 /// An inner join driven by a bounding box grid over the left input.
@@ -204,7 +287,16 @@ pub struct SpatialJoinExec {
     projection: Option<Vec<usize>>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    /// The build side, collected once and shared by every output partition.
+    ///
+    /// A scan can hand its files to whichever stream asks first. Collecting it once per
+    /// partition would split the build side between the partitions and lose matches.
+    build: Arc<Mutex<Option<SharedBuild>>>,
 }
+
+/// The collected build side, as a future every partition can await.
+type SharedBuild =
+    Shared<BoxFuture<'static, std::result::Result<Arc<BuildSide>, Arc<DataFusionError>>>>;
 
 impl SpatialJoinExec {
     /// Build the operator. `schema` must be the schema the join it replaces produced.
@@ -239,7 +331,30 @@ impl SpatialJoinExec {
             projection,
             schema,
             properties: Arc::new(properties),
+            build: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The build side future. The first partition to ask starts it, and the others share it.
+    fn build_side(&self, context: Arc<TaskContext>) -> Result<SharedBuild> {
+        let mut slot = self
+            .build
+            .lock()
+            .map_err(|_| DataFusionError::Internal("SpatialJoinExec build lock poisoned".into()))?;
+        if let Some(shared) = slot.as_ref() {
+            return Ok(shared.clone());
+        }
+        let left = Arc::clone(&self.left);
+        let column = self.left_column;
+        let shared = async move {
+            let collected = collect(Arc::clone(&left), context).await?;
+            Ok(Arc::new(BuildSide::new(&left.schema(), collected, column)?))
+        }
+        .map_err(Arc::new)
+        .boxed()
+        .shared();
+        *slot = Some(shared.clone());
+        Ok(shared)
     }
 }
 
@@ -308,19 +423,18 @@ impl ExecutionPlan for SpatialJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let left = Arc::clone(&self.left);
+        let build_side = self.build_side(Arc::clone(&context))?;
         let right = Arc::clone(&self.right);
         let schema = Arc::clone(&self.schema);
-        let left_column = self.left_column;
         let right_column = self.right_column;
         let predicate = self.predicate;
         let first_is_left = self.first_is_left;
         let projection = self.projection.clone();
 
         let batches = futures::stream::once(async move {
-            // The build side is read once, in full. Everything after this step streams.
-            let collected = collect(Arc::clone(&left), Arc::clone(&context)).await?;
-            let build = BuildSide::new(&left.schema(), collected, left_column)?;
+            // The build side is read once, in full, for all partitions. Everything after this
+            // step streams.
+            let build = build_side.await.map_err(DataFusionError::Shared)?;
             let probe = right.execute(partition, context)?;
             let out = Arc::clone(&schema);
 
@@ -478,7 +592,13 @@ fn join_one_batch(
             schema.fields().len()
         );
     }
-    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
+    // A join under `count(*)` keeps no column, so the batch states its row count.
+    let options = RecordBatchOptions::new().with_row_count(Some(probe_take.len()));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        columns,
+        &options,
+    )?)
 }
 
 /// The output schema of an inner join: the left fields, then the right fields.
